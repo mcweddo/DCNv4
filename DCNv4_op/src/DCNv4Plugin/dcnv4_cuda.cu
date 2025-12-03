@@ -43,7 +43,7 @@ at::Tensor dcnv4_cuda_forward(
   const int padded_offset_dim = p_offset.size(3);
 
   // tensor core requirement
-  assert(padded_offset_dim % 8 == 0);
+  AT_ASSERTM(padded_offset_dim % 8 == 0, "padded_offset_dim must be divisible by 8");
 
   const int height_out =
       (height_in + 2 * pad_h - (dilation_h * (kernel_h - 1) + 1)) / stride_h +
@@ -83,6 +83,10 @@ at::Tensor dcnv4_cuda_forward(
               group_channels, batch_n, height_in, width_in, height_out,
               width_out, offset_scale, remove_center, d_stride, block_thread,
               softmax, padded_offset_dim);
+          
+          // Check for CUDA errors
+          cudaError_t err = cudaGetLastError();
+          AT_ASSERTM(err == cudaSuccess, "CUDA error in forward pass: ", cudaGetErrorString(err));
         }));
   }
 
@@ -114,7 +118,7 @@ dcnv4_cuda_backward(
   const int width_in = value.size(2);
   const int channels = value.size(3);
   const int padded_offset_dim = p_offset.size(3);
-  assert(padded_offset_dim % 8 == 0);
+  AT_ASSERTM(padded_offset_dim % 8 == 0, "padded_offset_dim must be divisible by 8");
 
   const int height_out =
       (height_in + 2 * pad_h - (dilation_h * (kernel_h - 1) + 1)) / stride_h +
@@ -131,7 +135,8 @@ dcnv4_cuda_backward(
       channels, group * group_channels);
 
   auto dtype = value.dtype();
-  if (dtype == at::kHalf){
+  // Handle both Half and BFloat16 precision cases
+  if (dtype == at::kHalf || dtype == at::kBFloat16){
     dtype = at::kFloat;
   }
 
@@ -139,8 +144,9 @@ dcnv4_cuda_backward(
   auto grad_offset = at::zeros_like(p_offset, dtype);
 
   const int batch_n = im2col_step_;
+  // Fix: Make the view match the forward path structure
   auto grad_output_n = grad_output.view({batch / batch_n, batch_n, height_out, width_out,
-                               group, group_channels});
+                               group * group_channels});
   auto per_value_size = height_in * width_in * channels;
   auto per_offset_size = height_out * width_out * padded_offset_dim;
 
@@ -149,6 +155,8 @@ dcnv4_cuda_backward(
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half, at::ScalarType::BFloat16, value.scalar_type(),
         "dcnv4_backward_cuda", ([&] {
+          using opmath_t = at::opmath_type<scalar_t>;
+          
           dcnv4_col2im_cuda(
               at::cuda::getCurrentCUDAStream(),
               value.data_ptr<scalar_t>() + n * im2col_step_ * per_value_size,
@@ -158,19 +166,26 @@ dcnv4_cuda_backward(
               stride_w, pad_h, pad_w, dilation_h, dilation_w, group,
               group_channels, batch_n, height_in, width_in, height_out,
               width_out, offset_scale, remove_center,
-              grad_input.data<opmath_t>() + n * im2col_step_ * per_value_size,
-              grad_offset.data<opmath_t>() +
+              grad_input.data_ptr<opmath_t>() + n * im2col_step_ * per_value_size,
+              grad_offset.data_ptr<opmath_t>() +
                   n * im2col_step_ * per_offset_size,
               d_stride, block_thread, softmax, padded_offset_dim
               );
+          
+          // Check for CUDA errors
+          cudaError_t err = cudaGetLastError();
+          AT_ASSERTM(err == cudaSuccess, "CUDA error in backward pass: ", cudaGetErrorString(err));
         }));
   }
 
-  if(value.dtype() == torch::kHalf){
-    return {grad_input.to(torch::kHalf), grad_offset.to(torch::kHalf)};
+  // Keep namespace consistent and handle all low precision types
+  if(value.dtype() == at::kHalf){
+    return {grad_input.to(at::kHalf), grad_offset.to(at::kHalf)};
+  }
+  else if(value.dtype() == at::kBFloat16){
+    return {grad_input.to(at::kBFloat16), grad_offset.to(at::kBFloat16)};
   }
   else{
     return {grad_input, grad_offset};
   }
 }
-
